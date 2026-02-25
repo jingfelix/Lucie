@@ -10,22 +10,32 @@ import SwiftData
 
 @main
 struct LucieApp: App {
-    var sharedModelContainer: ModelContainer = {
+    private let sharedModelContainer: ModelContainer
+    @StateObject private var recorder: KeyboardRecorder
+
+    init() {
         let schema = Schema([
-            Item.self,
+            KeystrokeSession.self,
+            KeystrokeEvent.self,
+            RecorderSettings.self,
         ])
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 
+        let container: ModelContainer
         do {
-            return try ModelContainer(for: schema, configurations: [modelConfiguration])
+            container = try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
             fatalError("Could not create ModelContainer: \(error)")
         }
-    }()
+
+        sharedModelContainer = container
+        _recorder = StateObject(wrappedValue: KeyboardRecorder(modelContext: container.mainContext))
+    }
 
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environmentObject(recorder)
         }
         .modelContainer(sharedModelContainer)
     }
