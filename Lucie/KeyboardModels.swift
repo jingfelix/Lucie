@@ -77,15 +77,18 @@ final class KeystrokeEvent {
 final class RecorderSettings {
     @Attribute(.unique) var id: UUID
     var isRecordingEnabled: Bool
+    var isModifierRecordingEnabled: Bool?
     var updatedAt: Date
 
     init(
         id: UUID = UUID(),
         isRecordingEnabled: Bool = true,
+        isModifierRecordingEnabled: Bool? = true,
         updatedAt: Date = Date()
     ) {
         self.id = id
         self.isRecordingEnabled = isRecordingEnabled
+        self.isModifierRecordingEnabled = isModifierRecordingEnabled
         self.updatedAt = updatedAt
     }
 }

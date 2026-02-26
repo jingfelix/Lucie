@@ -13,17 +13,27 @@ import SwiftData
 
 @MainActor
 final class KeyboardRecorder: ObservableObject {
+    private struct ModifierKeyToken: Hashable {
+        let source: String
+        let keyCode: UInt16
+    }
+
     @Published private(set) var isRecordingEnabled: Bool
+    @Published private(set) var isModifierRecordingEnabled: Bool
     @Published private(set) var isMonitoring = false
     @Published private(set) var accessibilityGranted = AXIsProcessTrusted()
+    @Published private(set) var inputMonitoringGranted = CGPreflightListenEventAccess()
 
     private let modelContext: ModelContext
     private let splitInterval: TimeInterval = 5 * 60
+    private let appProcessID = Int64(ProcessInfo.processInfo.processIdentifier)
 
     private var settings: RecorderSettings
     private var localMonitor: Any?
-    private var globalMonitor: Any?
+    private var globalEventTap: CFMachPort?
+    private var globalEventTapSource: CFRunLoopSource?
     private var idleTimer: Timer?
+    private var activeModifierPresses: Set<ModifierKeyToken> = []
     private var currentSession: KeystrokeSession?
     private var lastInputAt: Date?
 
@@ -32,6 +42,12 @@ final class KeyboardRecorder: ObservableObject {
         let loadedSettings = KeyboardRecorder.loadOrCreateSettings(in: modelContext)
         settings = loadedSettings
         isRecordingEnabled = loadedSettings.isRecordingEnabled
+        isModifierRecordingEnabled = loadedSettings.isModifierRecordingEnabled ?? true
+        if loadedSettings.isModifierRecordingEnabled == nil {
+            loadedSettings.isModifierRecordingEnabled = true
+            loadedSettings.updatedAt = Date()
+            persistContext()
+        }
         updateMonitoringState()
     }
 
@@ -39,8 +55,11 @@ final class KeyboardRecorder: ObservableObject {
         if let localMonitor {
             NSEvent.removeMonitor(localMonitor)
         }
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
+        if let globalEventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), globalEventTapSource, .commonModes)
+        }
+        if let globalEventTap {
+            CFMachPortInvalidate(globalEventTap)
         }
         idleTimer?.invalidate()
     }
@@ -57,17 +76,45 @@ final class KeyboardRecorder: ObservableObject {
         updateMonitoringState()
     }
 
+    func setModifierRecordingEnabled(_ enabled: Bool) {
+        guard enabled != isModifierRecordingEnabled else {
+            return
+        }
+
+        isModifierRecordingEnabled = enabled
+        settings.isModifierRecordingEnabled = enabled
+        settings.updatedAt = Date()
+        if !enabled {
+            activeModifierPresses.removeAll()
+        }
+        persistContext()
+    }
+
     func requestAccessibilityPermission() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
-        refreshAccessibilityStatus()
+        refreshPermissionStatus()
     }
 
     func refreshAccessibilityStatus() {
-        accessibilityGranted = AXIsProcessTrusted()
+        refreshPermissionStatus()
     }
 
-    func openPrivacySettings() {
+    func requestInputMonitoringPermission() {
+        _ = CGRequestListenEventAccess()
+        refreshPermissionStatus()
+    }
+
+    func openInputMonitoringSettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        ) else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    func openAccessibilitySettings() {
         guard let url = URL(
             string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         ) else {
@@ -76,8 +123,17 @@ final class KeyboardRecorder: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func openPrivacySettings() {
+        openAccessibilitySettings()
+    }
+
+    private func refreshPermissionStatus() {
+        accessibilityGranted = AXIsProcessTrusted()
+        inputMonitoringGranted = CGPreflightListenEventAccess()
+    }
+
     private func updateMonitoringState() {
-        refreshAccessibilityStatus()
+        refreshPermissionStatus()
         if isRecordingEnabled {
             startMonitoring()
         } else {
@@ -95,11 +151,7 @@ final class KeyboardRecorder: ObservableObject {
             return event
         }
 
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            Task { @MainActor in
-                self?.capture(event, source: "global")
-            }
-        }
+        installGlobalEventTap()
 
         let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let self else {
@@ -115,20 +167,98 @@ final class KeyboardRecorder: ObservableObject {
     }
 
     private func stopMonitoring() {
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-            self.localMonitor = nil
-        }
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
-            self.globalMonitor = nil
-        }
+        removeLocalMonitor()
+        removeGlobalEventTap()
+        activeModifierPresses.removeAll()
         idleTimer?.invalidate()
         idleTimer = nil
         closeCurrentSession(using: lastInputAt)
         lastInputAt = nil
         isMonitoring = false
         persistContext()
+    }
+
+    private func installGlobalEventTap() {
+        removeGlobalEventTap()
+
+        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: KeyboardRecorder.eventTapCallback,
+            userInfo: userInfo
+        ) else {
+            refreshPermissionStatus()
+            return
+        }
+
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            refreshPermissionStatus()
+            return
+        }
+
+        globalEventTap = tap
+        globalEventTapSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        refreshPermissionStatus()
+    }
+
+    private func removeLocalMonitor() {
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+    }
+
+    private func removeGlobalEventTap() {
+        if let globalEventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), globalEventTapSource, .commonModes)
+            self.globalEventTapSource = nil
+        }
+        if let globalEventTap {
+            CFMachPortInvalidate(globalEventTap)
+            self.globalEventTap = nil
+        }
+    }
+
+    private func handleGlobalEventTap(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let globalEventTap {
+                CGEvent.tapEnable(tap: globalEventTap, enable: true)
+            }
+            return
+        }
+
+        guard type == .keyDown || type == .flagsChanged else {
+            return
+        }
+
+        if event.getIntegerValueField(.eventTargetUnixProcessID) == appProcessID {
+            return
+        }
+
+        guard let nsEvent = NSEvent(cgEvent: event) else {
+            return
+        }
+        capture(nsEvent, source: "global")
+    }
+
+    private static let eventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
+        guard let userInfo else {
+            return Unmanaged.passUnretained(event)
+        }
+        let recorder = Unmanaged<KeyboardRecorder>.fromOpaque(userInfo).takeUnretainedValue()
+        MainActor.assumeIsolated {
+            recorder.handleGlobalEventTap(type: type, event: event)
+        }
+        return Unmanaged.passUnretained(event)
     }
 
     private func capture(_ event: NSEvent, source: String) {
@@ -138,9 +268,17 @@ final class KeyboardRecorder: ObservableObject {
         guard event.type == .keyDown || event.type == .flagsChanged else {
             return
         }
+        if event.type == .flagsChanged, !isModifierRecordingEnabled {
+            return
+        }
 
         let now = Date()
         splitSessionIfNeeded(referenceTime: now)
+
+        if event.type == .flagsChanged,
+           handleModifierFlagsChanged(event, source: source, timestamp: now) {
+            return
+        }
 
         let session = activeSession(at: now)
         let formatted = KeyEventFormatter.format(event)
@@ -159,6 +297,40 @@ final class KeyboardRecorder: ObservableObject {
         session.endedAt = now
         lastInputAt = now
         persistContext()
+    }
+
+    private func handleModifierFlagsChanged(_ event: NSEvent, source: String, timestamp: Date) -> Bool {
+        guard let transition = KeyEventFormatter.modifierTransition(event) else {
+            return false
+        }
+
+        let token = ModifierKeyToken(source: source, keyCode: event.keyCode)
+        if transition.isDown {
+            activeModifierPresses.insert(token)
+            return true
+        }
+
+        guard activeModifierPresses.remove(token) != nil else {
+            return true
+        }
+
+        let session = activeSession(at: timestamp)
+        let entry = KeystrokeEvent(
+            timestamp: timestamp,
+            displayText: transition.name,
+            rawCharacters: "",
+            keyCode: Int(event.keyCode),
+            modifierFlagsRawValue: Int(event.modifierFlags.rawValue),
+            eventType: "modifierPress",
+            source: source,
+            session: session
+        )
+        modelContext.insert(entry)
+
+        session.endedAt = timestamp
+        lastInputAt = timestamp
+        persistContext()
+        return true
     }
 
     private func splitSessionIfNeeded(referenceTime: Date) {
@@ -299,6 +471,14 @@ private enum KeyEventFormatter {
         default:
             return ("Unknown", event.characters ?? "", "unknown")
         }
+    }
+
+    static func modifierTransition(_ event: NSEvent) -> (name: String, isDown: Bool)? {
+        guard let info = modifierKeyMap[event.keyCode], info.flag != .capsLock else {
+            return nil
+        }
+        let isDown = event.modifierFlags.contains(info.flag)
+        return (info.name, isDown)
     }
 
     private static func formatModifierState(_ event: NSEvent) -> String {
